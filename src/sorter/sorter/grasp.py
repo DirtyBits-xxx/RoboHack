@@ -1,28 +1,53 @@
-"""Pick and place as waypoints in the object's frame: every point is a hand pose, derived from the detected object
-(position, yaw, size) or from the tray, solved with IK from the previous point. The lift and the transit are fixed
-heights. All numbers that need tuning in the simulator are in the block below.
+"""Pick and place as waypoints in the object's frame, with candidates ranked and checked for collisions.
 
-The hand frame H (see kinematics.py): origin at the finger bases, z along the fingers, y out of the palm.
+Two grasp modes, both with the hand frame H of kinematics.py (z along the fingers, y out of the palm):
+  top  - fingers point down, the palm looks at the object from the side: the hand comes from above and the curled
+         fingers grip the lower part. The only way for flat objects (dishes) and for anything the side mode cannot reach.
+  side - fingers point forward (horizontal), the palm looks at the object's side, thumb and fingers wrap it like a
+         hand around a bottle. Needs an object tall enough for the whole hand to fit beside it above the table.
+
+A candidate is a hand pose from the object (position, yaw, size) plus the pre-grasp pose, the lift, and the carried
+object's cylinder in the hand frame. Candidates are filtered by IK and by collision along every motion, then ranked
+by a grasp-quality proxy (grip thickness against the hand span, centre-of-mass offset from the grip: the Ferrari-Canny
+idea reduced to what a simulator hand can use), by clearance and by joint travel. Once the object is held, the lift to
+a fixed height (tallest object of the set + margin), the transit, the lowering into a free tray slot and the release are
+a fixed sequence of waypoints. All numbers that need tuning in the simulator are in the block below.
 """
+import time
+import collections
 from dataclasses import dataclass
 
 import numpy as np
 
-from .kinematics import look_down, pose
-from .perception import TABLE_Z, TRAY_HEIGHT, TRAYS
+from . import collision as col
+from .kinematics import FINGER_REACH, look_down
 
 # ---- tuning block -----------------------------------------------------------------------------------------------
-FINGER_LEN = 0.075       # finger bases to fingertips, fingers pointing down
-TIP_CLEARANCE = 0.012    # fingertips stop this high above the table
-PALM_GAP = 0.018         # palm face to the object
-HOVER = 0.10             # pre-grasp height above the grasp height
-LIFT_MARGIN = 0.05       # error allowance: the carried object's bottom clears the tallest object of the set by this much
-MAX_WAIST = 1.0          # rad, do not let IK spin the body
-RELEASE_ABOVE_RIM = 0.02 # object bottom height above the tray rim when the hand opens
-SLOT_DY = 0.09           # slots along the tray's long side
-READY_ELBOW = -0.6       # rad, arms hang at the sides with the elbow slightly bent: below the table, out of the camera's view
-RELEASE_APPROACH = (0.7, 0.0, -0.7)   # fingers 45 degrees down and forward: reaches the side trays, see tools/reach.py
+TIP_CLEARANCE = 0.02       # top mode: fingertips stop this high above the table
+PALM_GAP = 0.018           # palm face to the object
+HOVER = 0.08               # top mode: pre-grasp height above the grasp
+SIDE_STANDOFF = 0.08       # side mode: the pre-grasp is this far back along the fingers
+SIDE_REACH = 0.045         # side mode: the object centre is this far ahead of the finger bases
+SIDE_MIN_Z = 0.065         # side mode: finger bases at least this high above the table (the whole hand is ~8 cm wide)
+MIN_SIDE_HEIGHT = 0.065    # lower objects are not picked from the side
+SIDE_YAWS = np.radians([-50, -25, 0, 25, 50])   # side mode: approach directions, relative to pelvis +x
+LIFT_MARGIN = 0.05         # error allowance: the carried object's bottom clears the tallest object of the set by this much
+MAX_GRIP = 0.095           # thickest object (across the curled fingers) the hand can hold
+WIDE = 0.085               # objects wider than this on both sides (dishes) are taken by the rim from above
+RIM_GRIP = 0.05            # grip thickness of such a rim grasp, and its quality penalty
+RIM_PENALTY = 0.6
+GOOD_GRIP = 0.065
+MAX_WAIST = 1.0            # rad, do not let IK spin the body
+RELEASE_ABOVE_RIM = 0.02   # the carried object's lowest point is this far above the tray rim when the hand opens
+RELEASE_EXTRA = (0.0, 0.02, 0.04)    # if the lowest release height is not reachable, try these higher, never above
+RELEASE_APPROACHES = [(0.7, 0.0, -0.7), (0.5, 0.0, -0.87), (0.9, 0.0, -0.45), (1.0, 0.0, 0.0)]
+N_PICK = 4                 # feasible picks to rank before the place is planned
+PICK_BUDGET = 0.8          # s of real time to find picks for one object and arm
+PLACE_BUDGET = 1.2         # s of real time to find a way into one tray slot
 # -----------------------------------------------------------------------------------------------------------------
+
+
+STATS = collections.Counter()   # why candidates were rejected, for tests and tuning
 
 
 @dataclass
@@ -32,94 +57,244 @@ class Step:
     hand: str = None       # "open" / "close" to apply after reaching this step
 
 
-def ready_pose(arm):
-    q = np.zeros(len(arm.names))
-    q[arm.names.index(f"elbow_pitch_{arm.side[0]}_joint")] = READY_ELBOW
+@dataclass
+class Pick:
+    mode: str
+    side: str
+    steps: list            # pregrasp(open), grasp(close), lift
+    held: col.Held
+    score: float
+    thickness: float
+
+
+@dataclass
+class Plan:
+    side: str
+    mode: str
+    steps: list
+    tray: str
+    slot: tuple
+    score: float = 0.0
+
+
+def home_pose(arm):
+    """The simulator's initial arm pose: all arm joints zero, arms hanging at the sides, below the table and clear of
+    the head camera."""
+    return np.zeros(len(arm.names))
+
+
+RAISE_ROLL = 1.5           # rad, shoulder roll outwards of the raise pose: the hand is lifted beside the body to above the
+                           # table top before it moves forward (the table edge is 0.22 m from the robot, a hanging arm swung
+                           # forward passes through it)
+
+
+def raise_pose(arm):
+    q = home_pose(arm)
+    q[arm.names.index(f"shoulder_roll_{arm.side[0]}_joint")] = RAISE_ROLL * (-1.0 if arm.side == "right" else 1.0)
     return q
 
 
-def solve(arm, T, seed, rng, tries=5):
-    """First IK solution close to `seed` with a sane waist."""
+def solve(arm, T, seed, rng, tries=6):
+    """IK solution for the hand pose T: first from `seed`, then from random restarts, alternating between configurations
+    perturbed around the seed and ones spread over most of the joint range. The waist is kept sane."""
     for k in range(tries):
-        q0 = seed if k == 0 else np.clip(seed + rng.normal(0, 0.6, len(seed)), arm.lo, arm.hi)
+        if k == 0:
+            q0 = seed
+        elif k % 2:
+            q0 = np.clip(seed + rng.normal(0, 0.5, len(seed)), arm.lo, arm.hi)
+        else:
+            q0 = rng.uniform(arm.lo * 0.6, arm.hi * 0.6)
         q, ok, _, _ = arm.ik(T, q0)
         if ok and abs(q[0]) <= MAX_WAIST:
             return q
     return None
 
 
-def palm_candidates(arm_side, cluster):
-    """Horizontal directions from the hand towards the object. The palm looks along the object's short side so the
-    curled fingers grip across the thin dimension."""
-    yaw = cluster.yaw
-    long_ax = np.array([np.cos(yaw), np.sin(yaw), 0.0])
-    short_ax = np.array([-np.sin(yaw), np.cos(yaw), 0.0])
-    elongated = cluster.extents[0] > 1.25 * cluster.extents[1]
-    inward = np.array([0.0, 1.0 if arm_side == "right" else -1.0, 0.0])
-    cands = [short_ax, -short_ax] if elongated else [inward, np.array([1.0, 0, 0]), -inward]
-    if elongated:
-        cands += [long_ax, -long_ax] if cluster.extents[0] < 0.09 else []
-    return cands
-
-
-def plan_pick(arm, cluster, table_z, q_ready, rng):
-    """[pregrasp, grasp(close), lift] steps for `arm`, or None. The lift height is set by the caller."""
-    best = None
-    for d in palm_candidates(arm.side, cluster):
-        half = 0.5 * (abs(d[0] * np.cos(cluster.yaw) + d[1] * np.sin(cluster.yaw)) * cluster.extents[0] +
-                      abs(-d[0] * np.sin(cluster.yaw) + d[1] * np.cos(cluster.yaw)) * cluster.extents[1])
-        xy = cluster.center - d[:2] * (half + PALM_GAP)
-        z = table_z + TIP_CLEARANCE + FINGER_LEN
-        grasp_T = look_down((0, 0, -1), d, (xy[0], xy[1], z))
-        pre_T = look_down((0, 0, -1), d, (xy[0], xy[1], z + HOVER))
-        q_pre = solve(arm, pre_T, q_ready, rng)
-        if q_pre is None:
-            continue
-        q_grasp = solve(arm, grasp_T, q_pre, rng)
-        if q_grasp is None:
-            continue
-        cost = np.abs(q_pre - q_ready).sum()
-        if best is None or cost < best[0]:
-            best = (cost, d, xy, z, q_pre, q_grasp)
-    if best is None:
-        return None
-    _, d, xy, z, q_pre, q_grasp = best
-    return {"palm": d, "xy": xy, "z": z, "steps": [Step("pregrasp", q_pre, "open"), Step("grasp", q_grasp, "close")]}
-
-
-def lift_step(arm, pick, lift_z, rng):
-    """Straight up from the grasp, hand orientation unchanged."""
-    T = look_down((0, 0, -1), pick["palm"], (pick["xy"][0], pick["xy"][1], lift_z))
-    q = solve(arm, T, pick["steps"][-1].q, rng)
-    return None if q is None else Step("lift", q)
-
-
-def lift_height(table_z, tallest, hang):
-    """Hand-origin height that keeps the carried object, hanging `hang` below the hand, above the tallest object of the
-    set (`tallest`, m) plus LIFT_MARGIN."""
-    return table_z + tallest + LIFT_MARGIN + hang
-
-
-def plan_place(arm, tray, dy0, hang, q_from, rng):
-    """[above, release(open), retreat] for the slot at offset dy0 along the tray's long (y) side; the neighbours are the fallback."""
-    cx, cy = TRAYS[tray]
-    inward = np.array([0.0, 1.0 if arm.side == "right" else -1.0, 0.0])
-    rim = TABLE_Z + TRAY_HEIGHT
-    app = np.array(RELEASE_APPROACH, float)
-    drop = hang * abs(app[2]) / np.linalg.norm(app)         # how far the object bottom is below the hand origin
-    for dy in (dy0, 0.0, -dy0):
-        xy = (cx, cy + dy)
-        z_hi = rim + drop + RELEASE_ABOVE_RIM + 0.10
-        z_lo = rim + drop + RELEASE_ABOVE_RIM
-        pal = inward + np.array([0, 0, -0.3])
-        q_hi = solve(arm, look_down(app, pal, (*xy, z_hi)), q_from, rng)
-        if q_hi is None:
-            continue
-        q_lo = solve(arm, look_down(app, pal, (*xy, z_lo)), q_hi, rng)
-        q_lo = q_hi if q_lo is None else q_lo
-        return [Step("above_tray", q_hi), Step("release", q_lo, "open"), Step("retreat", q_hi)]
+def connect(arm, qa, qb, scene, held, rng, finger_floor=0.004):
+    """Waypoints leading from qa to qb without a collision: straight if clear, else with the arm first lifted beside the
+    body (raise pose), else through a via-pose above the goal. Returns configurations after qa (the last is qb) or None."""
+    clear = lambda x, y: col.path_clear(arm, x, y, scene, held, finger_floor)   # noqa: E731
+    if clear(qa, qb):
+        return [qb]
+    qr = raise_pose(arm)
+    starts = [[]] + ([[qr]] if clear(qa, qr) else [])
+    TB = arm.fk(qb)
+    for first in starts:
+        here = first[-1] if first else qa
+        if first and clear(here, qb):
+            return first + [qb]
+        for up in (0.10, 0.25):
+            T = TB.copy()
+            T[2, 3] += up
+            qv = solve(arm, T, here, rng, tries=3)
+            if qv is not None and clear(here, qv) and clear(qv, qb):
+                return first + [qv, qb]
     return None
 
 
-def slot_offsets(n):
-    return [0.0, SLOT_DY, -SLOT_DY][:max(n, 1)]
+def connect_back(arm, qa, qb, scene, held, rng):
+    """connect() for a path that ends at the hanging pose, planned from that end (joint-space motions are reversible)."""
+    way = connect(arm, qb, qa, scene, held, rng)
+    if way is None:
+        return None
+    pts = [qb] + way          # qb, w1, ..., qa
+    return list(reversed(pts[:-1]))
+
+
+def _half_along(cluster, d):
+    c, s = np.cos(cluster.yaw), np.sin(cluster.yaw)
+    return 0.5 * (abs(d[0] * c + d[1] * s) * cluster.extents[0] + abs(-d[0] * s + d[1] * c) * cluster.extents[1])
+
+
+def candidates(cluster, arm_side, modes):
+    """(mode, approach, palm, hand origin, pre-grasp origin, thickness) in the preferred order of `modes`."""
+    out = []
+    h = cluster.height
+    for mode in modes:
+        if mode == "top":
+            long_ax = np.array([np.cos(cluster.yaw), np.sin(cluster.yaw), 0.0])
+            short_ax = np.array([-np.sin(cluster.yaw), np.cos(cluster.yaw), 0.0])
+            dirs = [short_ax, -short_ax] + [np.array([np.cos(a), np.sin(a), 0.0]) for a in np.radians(np.arange(0, 360, 45))]
+            if cluster.extents[0] < 1.25 * cluster.extents[1]:
+                dirs = dirs[2:]
+            z = FINGER_REACH + TIP_CLEARANCE
+            for d in dirs:
+                xy = cluster.center - d[:2] * (_half_along(cluster, d) + PALM_GAP)
+                thick = 2 * _half_along(cluster, d)
+                if cluster.extents[1] > WIDE:      # a rim grasp: the hand straddles the edge, not the whole object
+                    xy = cluster.center - d[:2] * (_half_along(cluster, d) + PALM_GAP - 0.02)
+                    thick = RIM_GRIP
+                out.append(("top", (0, 0, -1.0), d, np.array([xy[0], xy[1], z]), np.array([0, 0, HOVER]), thick))
+        elif mode == "side" and h >= MIN_SIDE_HEIGHT:
+            z = float(np.clip(0.6 * h, SIDE_MIN_Z, 0.11))
+            for yaw in SIDE_YAWS:
+                a = np.array([np.cos(yaw), np.sin(yaw), 0.0])
+                for sign in ((1, -1) if arm_side == "right" else (-1, 1)):
+                    p = sign * np.array([-a[1], a[0], 0.0])
+                    xy = cluster.center - p[:2] * (_half_along(cluster, p) + PALM_GAP) - a[:2] * SIDE_REACH
+                    out.append(("side", tuple(a), p, np.array([xy[0], xy[1], z]), -a * SIDE_STANDOFF, 2 * _half_along(cluster, p)))
+    return out
+
+
+def quality(mode, thickness, h):
+    """Grasp-quality proxy in 0..1: the thickness across the curled fingers against the hand span, and how far the grip is
+    from the centre of mass (the torque that the grip has to resist)."""
+    if thickness > MAX_GRIP:
+        return 0.0
+    if thickness == RIM_GRIP:
+        return RIM_PENALTY
+    fit = 1.0 - 0.8 * float(np.clip((thickness - GOOD_GRIP) / (MAX_GRIP - GOOD_GRIP), 0.0, 1.0))
+    grip_z = FINGER_REACH * 0.5 + TIP_CLEARANCE if mode == "top" else float(np.clip(0.6 * h, SIDE_MIN_Z, 0.11))
+    com = abs(grip_z - h / 2) / max(h, 0.04)
+    return fit * float(np.clip(1.0 - 0.8 * com, 0.2, 1.0))
+
+
+def plan_pick(arm, cluster, table_z, scene, tallest, rng, modes=("side", "top"), n_wanted=N_PICK):
+    """Feasible, collision-free picks of `cluster` with `arm`, best first. `scene` holds every other object."""
+    q_home = home_pose(arm)
+    scene_t = scene          # `scene` holds every object except the target
+    picks, t_end = [], time.monotonic() + PICK_BUDGET
+    for mode, app, palm, off, pre_off, thick in candidates(cluster, arm.side, modes):
+        if time.monotonic() > t_end:
+            break
+        qual = quality(mode, thick, cluster.height)
+        if qual <= 0.0:
+            STATS[mode + ": too thick for the hand"] += 1
+            continue
+        pos = np.array([off[0], off[1], table_z + off[2]])
+        T_g = look_down(app, palm, pos)
+        T_p = look_down(app, palm, pos + pre_off)
+        # the grasp pose is the hard one for IK; the pre-grasp and the lift are close to it and follow by continuation
+        q_g = solve(arm, T_g, raise_pose(arm), rng, tries=8)
+        q_pre = None if q_g is None else solve(arm, T_p, q_g, rng, tries=2)
+        if q_g is None:
+            STATS[mode + ": grasp IK"] += 1
+            continue
+        if q_pre is None or not col.path_clear(arm, q_pre, q_g, scene_t, None):
+            STATS[mode + ": pre-grasp IK or descent"] += 1
+            continue
+        via = connect(arm, q_home, q_pre, scene_t, None, rng)
+        if via is None:
+            STATS[mode + ": no path from home"] += 1
+            continue
+        T_l = T_g.copy()
+        T_l[2, 3] += tallest + LIFT_MARGIN
+        q_l = solve(arm, T_l, q_g, rng)
+        # held object: a vertical cylinder in the world at the grasp, as seen from the hand frame
+        centre = np.array([cluster.center[0], cluster.center[1], table_z + cluster.height / 2])
+        held = col.Held(centre_H=T_g[:3, :3].T @ (centre - T_g[:3, 3]), axis_H=T_g[:3, :3].T @ np.array([0, 0, 1.0]),
+                        radius=0.5 * max(cluster.extents), length=cluster.height)
+        if q_l is None or not col.path_clear(arm, q_g, q_l, scene_t, held):
+            STATS[mode + ": lift"] += 1
+            continue
+        clear = col.clearance(arm, q_pre, scene_t)
+        score = 3.0 * qual - 0.25 * float(np.abs(q_g - q_home).sum()) - 0.5 * abs(float(q_g[0])) + 2.0 * min(clear, 0.05)
+        steps = [Step(f"via{k}", q) for k, q in enumerate(via[:-1])] + [Step("pregrasp", q_pre, "open"), Step("grasp", q_g, "close"), Step("lift", q_l)]
+        STATS[mode + ": feasible"] += 1
+        picks.append(Pick(mode, arm.side, steps, held, score, thick))
+        if len(picks) >= n_wanted:
+            break
+    return sorted(picks, key=lambda p: -p.score)
+
+
+def _lowest(T_H, held):
+    """Height of the carried object's lowest point relative to the object's centre, for a hand orientation."""
+    ax = T_H[:3, :3] @ held.axis_H
+    return abs(ax[2]) * held.length / 2 + held.radius * float(np.sqrt(max(0.0, 1 - ax[2] ** 2)))
+
+
+def plan_place(arm, pick, tray_xy, slot, table_z, tray_height, scene, rng):
+    """[transit..., above, release(open), retreat, home...] for the slot, or None. The inside of the tray is entered from
+    above only: the carried object's lowest point stays above the rim until the hand opens. The hand tilts as the arm
+    needs to reach the side trays (see tools/reach.py), so the carried object tilts with it."""
+    q_home = home_pose(arm)
+    rim = table_z + tray_height
+    q_from = pick.steps[-1].q
+    shoulder = arm.skeleton(q_home)[0]["shoulder"][:2]
+    az_tray = float(np.arctan2(slot[1] - shoulder[1], slot[0] - shoulder[0]))
+    inward = 1.0 if arm.side == "right" else -1.0
+    t_end = time.monotonic() + PLACE_BUDGET
+    for az in (0.0, 0.5 * az_tray, az_tray):          # fingers forward (tested reachable), half way, towards the tray
+        c, s = np.cos(az), np.sin(az)
+        palm = np.array([-s, c, 0.0]) * inward
+        for app in RELEASE_APPROACHES:
+            a = np.array([app[0] * c - app[1] * s, app[0] * s + app[1] * c, app[2]])
+            pal = palm + np.array([0.0, 0.0, -0.3])
+            R = look_down(a, pal, np.zeros(3))
+            for extra in RELEASE_EXTRA:
+                if time.monotonic() > t_end:
+                    return None
+                centre = np.array([slot[0], slot[1], rim + RELEASE_ABOVE_RIM + extra + _lowest(R, pick.held)])
+                T_lo = look_down(a, pal, centre - R[:3, :3] @ pick.held.centre_H)
+                T_hi = T_lo.copy()
+                T_hi[2, 3] += 0.10
+                q_hi = solve(arm, T_hi, q_from, rng, tries=2)
+                q_lo = None if q_hi is None else solve(arm, T_lo, q_hi, rng, tries=2)
+                if q_lo is None or not col.path_clear(arm, q_hi, q_lo, scene, pick.held):
+                    continue
+                to_hi = connect(arm, q_from, q_hi, scene, pick.held, rng)
+                back = connect_back(arm, q_hi, q_home, scene, None, rng) if to_hi is not None else None
+                if to_hi is None or back is None:
+                    continue
+                steps = [Step(f"transit{k}", q) for k, q in enumerate(to_hi[:-1])]
+                steps += [Step("above_tray", q_hi), Step("release", q_lo, "open"), Step("retreat", q_hi)]
+                return steps + [Step(f"home{k}", q) for k, q in enumerate(back)]
+    return None
+
+
+def plan_object(arms, cluster, table_z, scene, tallest, rng, modes, trays, tray_maps, tray_of, tray_height, tray_size_slots=3,
+                skip_sides=()):
+    """Best full plan (pick, lift, transit, place, back home) for one object: the arm on its side first, the grasp
+    candidates ranked, the tray slot with the most room. Returns a Plan or None."""
+    tray = tray_of[cluster.category]
+    sides = ("left", "right") if cluster.center[1] >= 0 else ("right", "left")
+    for side in sides:
+        if side in skip_sides:
+            continue
+        arm = arms[side]
+        for pick in plan_pick(arm, cluster, table_z, scene, tallest, rng, modes):
+            for slot in tray_maps[tray].slots(cluster.extents, k=tray_size_slots):
+                steps = plan_place(arm, pick, trays[tray], slot[:2], table_z, tray_height, scene, rng)
+                if steps:
+                    return Plan(side, pick.mode, pick.steps + steps, tray, slot, pick.score)
+    return None

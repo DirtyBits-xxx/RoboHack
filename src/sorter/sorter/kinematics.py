@@ -48,6 +48,9 @@ HAND_IN_TCP = {"right": pose(np.diag([-1.0, 1.0, -1.0]), [0.0, 0.0, -0.14]),
                "left": pose(np.diag([1.0, -1.0, -1.0]), [0.0, 0.0, -0.14])}
 
 
+FINGER_REACH = 0.08   # finger bases to fingertips along the hand z axis, m
+
+
 class Arm:
     def __init__(self, side):
         self.side = side
@@ -56,32 +59,52 @@ class Arm:
         self.lo = np.array([j["limit"][0] for j in self.joints if j["type"] == "revolute"])
         self.hi = np.array([j["limit"][1] for j in self.joints if j["type"] == "revolute"])
         self.tool = HAND_IN_TCP[side]
+        self._static = [pose(rpy_matrix(*j["rpy"]), j["xyz"]) for j in self.joints]
+        self._axis = [np.asarray(j["axis"], float) / (np.linalg.norm(j["axis"]) or 1.0) for j in self.joints]
+
+    def frames(self, q):
+        """Hand pose, joint axes and origins (pelvis frame) and the origin of every chain frame, in one pass."""
+        T, k = np.eye(4), 0
+        axes, origins, pts = [], [], [T[:3, 3].copy()]
+        for j, S, a in zip(self.joints, self._static, self._axis):
+            T = T @ S
+            if j["type"] == "revolute":
+                axes.append(T[:3, :3] @ a)
+                origins.append(T[:3, 3].copy())
+                c, s_ = np.cos(q[k]), np.sin(q[k])
+                K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+                R = np.eye(4)
+                R[:3, :3] = np.eye(3) + s_ * K + (1 - c) * (K @ K)
+                T = T @ R
+                k += 1
+            pts.append(T[:3, 3].copy())
+        return T, axes, origins, pts
 
     def fk_tcp(self, q):
-        T, k = np.eye(4), 0
-        for j in self.joints:
-            T = T @ pose(rpy_matrix(*j["rpy"]), j["xyz"])
-            if j["type"] == "revolute":
-                T = T @ pose(axis_matrix(j["axis"], q[k]), np.zeros(3))
-                k += 1
-        return T
+        return self.frames(q)[0]
 
     def fk(self, q):
         """Pose of the hand frame H in pelvis."""
         return self.fk_tcp(q) @ self.tool
 
-    def _jacobian(self, q, eps=1e-5):
-        T0 = self.fk(q)
-        J = np.zeros((6, len(q)))
-        for i in range(len(q)):
-            dq = q.copy()
-            dq[i] += eps
-            T1 = self.fk(dq)
-            J[:3, i] = (T1[:3, 3] - T0[:3, 3]) / eps
-            J[3:, i] = rot_error(T1[:3, :3], T0[:3, :3]) / eps
-        return J, T0
+    def skeleton(self, q):
+        """Pelvis-frame points for collision capsules: shoulder, elbow, wrist, tcp, hand origin H, fingertips, and
+        the hand pose."""
+        T, _, _, pts = self.frames(q)
+        TH = T @ self.tool
+        tip = TH[:3, 3] + TH[:3, 2] * FINGER_REACH
+        return {"shoulder": pts[3], "elbow": pts[5], "wrist": pts[7], "tcp": pts[9], "H": TH[:3, 3], "tip": tip}, TH
 
-    def ik(self, target, q0, lock=None, w_rot=0.5, iters=120, damping=0.05, tol_pos=2e-3, tol_rot=0.05):
+    def jacobian(self, q):
+        T, axes, origins, _ = self.frames(q)
+        TH = T @ self.tool
+        J = np.zeros((6, len(q)))
+        for i, (a, o) in enumerate(zip(axes, origins)):
+            J[:3, i] = np.cross(a, TH[:3, 3] - o)
+            J[3:, i] = a
+        return J, TH
+
+    def ik(self, target, q0, lock=None, w_rot=0.5, iters=80, damping=0.05, tol_pos=2e-3, tol_rot=0.05):
         """Damped least squares. `lock` maps a joint name to a fixed value (e.g. the waist). Returns (q, ok, pos_err, rot_err)."""
         lock = lock or {}
         q = np.clip(np.array(q0, float), self.lo, self.hi)
@@ -90,7 +113,7 @@ class Arm:
             q[self.names.index(n)] = v
         w = np.array([1, 1, 1, w_rot, w_rot, w_rot])
         for _ in range(iters):
-            J, T = self._jacobian(q)
+            J, T = self.jacobian(q)
             e = np.concatenate([target[:3, 3] - T[:3, 3], rot_error(target[:3, :3], T[:3, :3])])
             pe, re = np.linalg.norm(e[:3]), np.linalg.norm(e[3:])
             if pe < tol_pos and re < tol_rot:
@@ -98,7 +121,7 @@ class Arm:
             Jf = (J * w[:, None])[:, free]
             dq = Jf.T @ np.linalg.solve(Jf @ Jf.T + damping ** 2 * np.eye(6), w * e)
             q[free] = np.clip(q[free] + np.clip(dq, -0.3, 0.3), self.lo[free], self.hi[free])
-        J, T = self._jacobian(q)
+        J, T = self.jacobian(q)
         return q, False, np.linalg.norm(target[:3, 3] - T[:3, 3]), np.linalg.norm(rot_error(target[:3, :3], T[:3, :3]))
 
     def ik_multi(self, target, q_seed, lock=None, tries=12, seed=0, **kw):
