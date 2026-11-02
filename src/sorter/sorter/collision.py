@@ -10,13 +10,17 @@ from dataclasses import dataclass, field
 import numpy as np
 
 # (skeleton start, end, radius against objects and trays, radius against the table, table margin)
-SEGMENTS = [("shoulder", "elbow", 0.050, 0.050, 0.010),
-            ("elbow", "wrist", 0.045, 0.045, 0.010),
-            ("wrist", "tcp", 0.045, 0.045, 0.010),
+SEGMENTS = [("shoulder", "elbow", 0.060, 0.060, 0.010),
+            ("elbow", "wrist", 0.065, 0.065, 0.010),
+            ("wrist", "tcp", 0.050, 0.050, 0.010),
             ("tcp", "H", 0.050, 0.040, 0.005),
             ("H", "tip", 0.035, 0.0, 0.004)]
+# How careful the check is. Skipping an object scores 0, a bold attempt can score +10 and a knocked neighbour costs
+# nothing unless it lands in the wrong tray, so the planner tries the strict level first and then the bolder ones:
+# (scale of all capsule radii, segments checked against objects, object inflation)
+LEVELS = [(1.0, ("shoulder", "elbow", "wrist", "tcp"), 0.01), (0.8, ("wrist", "tcp"), 0.005), (0.6, ("tcp",), 0.0)]
+LEVEL = 0
 SAMPLE = 0.02          # spacing of the points checked along every capsule, m
-OBJECT_PAD = 0.01      # obstacle objects are inflated by this much
 PATH_STEP = 0.08       # rad, joint-space step between checked configurations
 
 
@@ -61,7 +65,7 @@ def scene_from(clusters, table_z, trays, tray_size, tray_height, skip=None):
     for c in clusters:
         if c.name is not None and c.name == skip:
             continue
-        r = 0.5 * max(c.extents) + OBJECT_PAD
+        r = 0.5 * max(c.extents) + LEVELS[LEVEL][2]
         cyl.append(Cylinder(np.asarray(c.center, float), r, table_z, table_z + c.height))
     boxes = [Box(np.asarray(xy, float), (tray_size[0] / 2, tray_size[1] / 2), table_z + tray_height) for xy in trays.values()]
     return Scene(table_z, cyl, boxes)
@@ -71,6 +75,11 @@ def _samples(a, b):
     n = max(2, int(np.ceil(np.linalg.norm(b - a) / SAMPLE)) + 1)
     t = np.linspace(0.0, 1.0, n)[:, None]
     return a + (b - a) * t
+
+
+def set_level(k):
+    global LEVEL
+    LEVEL = k
 
 
 def _hits(p, r_obj, r_tab, scene, table_margin, objects=True):
@@ -92,13 +101,15 @@ def _hits(p, r_obj, r_tab, scene, table_margin, objects=True):
 
 def config_clear(arm, q, scene, held=None, finger_floor=0.004):
     sk, TH = arm.skeleton(q)
+    scale, vs_objects, _ = LEVELS[LEVEL]
     for a, b, r_obj, r_tab, margin in SEGMENTS:
         pts = _samples(sk[a], sk[b])
+        r_obj, r_tab = r_obj * scale, r_tab * scale
         if a == "H":
             # fingers: touching the target object is the point of a grasp; only the table and the trays count
             if _hits(pts, r_obj, r_tab, scene, finger_floor, objects=False):
                 return False
-        elif _hits(pts, r_obj, r_tab, scene, margin):
+        elif _hits(pts, r_obj, r_tab, scene, margin, objects=a in vs_objects):
             return False
     if held is not None:
         c = TH[:3, :3] @ held.centre_H + TH[:3, 3]

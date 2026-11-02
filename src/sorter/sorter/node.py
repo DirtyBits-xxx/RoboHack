@@ -14,17 +14,18 @@ import rclpy
 from . import collision as col, grasp, perception as P
 from .kinematics import Arm
 from .objects_db import OBJECTS
-from .robot import HAND_OPEN, Robot
+from .robot import HAND_OPEN, MoveResult, Robot
 
 SORT_TASKS = ("sort2", "sort3")
 SECONDS_PER_OBJECT = 45.0          # the time limit of SCORING.md; no new object is started near the end
 TIME_RESERVE = 20.0
 SCAN_FRAMES = 3
 HEAD_PITCH = 0.4
+HEAD_SETTLE = 0.5
 EXTRA_VIEWS = (0.3, -0.3)          # head yaw of the extra views taken when the picture is uncertain
 MIN_CAT_MARGIN = 0.5               # skip an object whose category is not clearly better than the others (-10 vs 0)
 MAX_ATTEMPTS = 2
-PLAN_ROUND_BUDGET = 4.0            # s of real time to find one object that has a plan; the next round starts at the first untried one
+PLAN_ROUND_BUDGET = 6.0            # s of real time to find one object that has a plan; the next round starts at the first untried one
 HAND_CLOSE = [0.10, 0.10, 0.10, 0.10, 0.45, 0.10]   # fingers 1-4, thumb bend, thumb rotation; tune in the simulator
 GRIP_STALL = 0.08                  # fingers stopped this far from where an empty hand ends up: something is between them
 GRIP_EFFORT = 0.05
@@ -76,6 +77,7 @@ class Sorter:
 
     def look(self, yaw):
         self.r.move({"head_pitch_joint": HEAD_PITCH, "head_yaw_joint": yaw, "head_roll_joint": 0.0})
+        self.r.sleep(HEAD_SETTLE)         # the camera must stop swinging before a frame is used
 
     def calibrate_hands(self):
         """Where do the fingers stop when the hand closes on nothing? The state channels do not read like the command."""
@@ -120,9 +122,12 @@ class Sorter:
                 allP.append(p2)
                 allC.append(c2)
             self.look(0.0)
-            Pp, C = np.concatenate(allP), np.concatenate(allC)
-            clusters = P.segment_points(Pp, C, tz, self.trays)
-            P.assign(clusters, cats)
+            fused_P, fused_C = np.concatenate(allP), np.concatenate(allC)
+            fused = P.segment_points(fused_P, fused_C, tz, self.trays)
+            P.assign(fused, cats)
+            # a fusion with a pose error can merge neighbours: keep it only if it did not find fewer objects
+            if len(fused) >= len(clusters):
+                Pp, C, clusters = fused_P, fused_C, fused
         if self.sem is not None and clusters:
             names = [n for n in cats if n in OBJECTS]
             sem = self.sem.matrix(rgb, self.r.info, T, clusters, names)
@@ -136,16 +141,27 @@ class Sorter:
     def choose(self, cands, clusters, tz):
         """First object, in order of: not yet tried since the table last changed, tall first, that has a plan."""
         deadline = time.monotonic() + PLAN_ROUND_BUDGET
-        for c in sorted(cands, key=lambda k: (self.no_plan[k.name], -k.height)):
-            if time.monotonic() > deadline:
-                break
-            scene = col.scene_from([k for k in clusters if k is not c], tz, self.trays, P.TRAY_SIZE, P.TRAY_HEIGHT)
-            plan = grasp.plan_object(self.arms, c, tz, scene, self.tallest, self.rng, self.modes, self.trays, self.maps,
-                                     self.tray_of, P.TRAY_HEIGHT, skip_sides=self.faulty)
-            if plan is not None:
-                return c, plan
+        order = sorted(cands, key=lambda k: (self.no_plan[k.name], -k.height))
+        try:
+            # strict first; when nothing has a plan, the same objects again with a bolder collision model
+            for level in range(len(col.LEVELS)):
+                col.set_level(level)
+                for c in order:
+                    if time.monotonic() > deadline:
+                        break
+                    scene = col.scene_from([k for k in clusters if k is not c], tz, self.trays, P.TRAY_SIZE, P.TRAY_HEIGHT)
+                    plan = grasp.plan_object(self.arms, c, tz, scene, self.tallest, self.rng, self.modes, self.trays,
+                                             self.maps, self.tray_of, P.TRAY_HEIGHT, skip_sides=self.faulty)
+                    if plan is not None:
+                        self.log(f"{c.name}: plan at collision level {level}")
+                        return c, plan
+                self.log(f"no plan at collision level {level}")
+                if time.monotonic() > deadline:
+                    break
+        finally:
+            col.set_level(0)
+        for c in order:
             self.no_plan[c.name] += 1
-            self.log(f"{c.name}: no collision-free pick and place")
         return None
 
     def gripped(self, side):
@@ -189,6 +205,11 @@ class Sorter:
         reached, holding = [], False
         for s in plan.steps:
             res = self.go(arm, s.q)
+            if not res and s.label == "grasp" and res.reason == "blocked" and abs(res.worst_err) < 0.25:
+                # pressed against the object or the table on the last centimetres: close the hand anyway, the grip and
+                # weight checks decide whether anything was caught
+                self.log(f"{c.name}: grasp pose reached within {abs(res.worst_err):.2f} rad, closing")
+                res = MoveResult(True)
             if not res:
                 self.log(f"{c.name}: {s.label}: {res.reason}, {res.worst_joint} off by {res.worst_err:.2f} rad")
                 return self.abort(side, arm, reached, holding)

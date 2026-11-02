@@ -104,7 +104,7 @@ class FakeRobot:
 
 def main(seed):
     fake = FakeRobot(seed)
-    sys.modules["sorter.robot"] = types.SimpleNamespace(Robot=FakeRobot, HAND_OPEN=[1.0] * 6)
+    sys.modules["sorter.robot"] = types.SimpleNamespace(Robot=FakeRobot, MoveResult=Res, HAND_OPEN=[1.0] * 6)
     from sorter import node
     s = node.Sorter(fake)
     real_execute = s.execute
