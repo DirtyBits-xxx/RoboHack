@@ -26,6 +26,7 @@ EXTRA_VIEWS = (0.3, -0.3)          # head yaw of the extra views taken when the 
 MIN_CAT_MARGIN = 0.5               # skip an object whose category is not clearly better than the others (-10 vs 0)
 MAX_ATTEMPTS = 2
 LEVEL_BUDGET = (2.5, 1.5, 1.5)     # s of real time per collision level to find one object that has a plan
+GRASP_JOINT_TOL = 0.012             # tighter than transit: 0.04 rad left the hand base 3.2 cm from the planned side grasp
 HAND_CLOSE = [0.10, 0.10, 0.10, 0.10, 0.45, 0.10]   # fingers 1-4, thumb bend, thumb rotation; tune in the simulator
 GRIP_STALL = 0.08                  # fingers stopped this far from where an empty hand ends up: something is between them
 GRIP_EFFORT = 0.05
@@ -60,8 +61,9 @@ class Sorter:
         self.empty_closed = {"left": np.array(HAND_CLOSE[:4]), "right": np.array(HAND_CLOSE[:4])}
 
     # --- motion helpers ------------------------------------------------------------------------------------------
-    def go(self, arm, q):
-        return self.r.move(dict(zip(arm.names, q)))
+    def go(self, arm, q, tol=None):
+        targets = dict(zip(arm.names, q))
+        return self.r.move(targets) if tol is None else self.r.move(targets, tol=tol)
 
     def home(self):
         """Both arms and the waist to the initial pose, one retry. True when they are there."""
@@ -202,7 +204,7 @@ class Sorter:
         arm = self.arms[side]
         reached, holding = [], False
         for s in plan.steps:
-            res = self.go(arm, s.q)
+            res = self.go(arm, s.q, GRASP_JOINT_TOL if s.label == "grasp" else None)
             if not res and s.label == "grasp" and res.reason == "blocked" and abs(res.worst_err) < 0.25:
                 # pressed against the object or the table on the last centimetres: close the hand anyway, the grip and
                 # weight checks decide whether anything was caught
@@ -224,7 +226,8 @@ class Sorter:
                 r.set_hand(side, HAND_CLOSE)
                 r.sleep(1.0)
                 if not self.gripped(side):
-                    self.log(f"{c.name}: nothing in the hand ({np.round(r.hand[side][0], 2)})")
+                    self.log(f"{c.name}: nothing in the hand (position {np.round(r.hand[side][0], 2)}, "
+                             f"effort {np.round(r.hand[side][1], 2)})")
                     return self.abort(side, arm, reached, False)
                 holding = True
             elif s.label == "lift":
