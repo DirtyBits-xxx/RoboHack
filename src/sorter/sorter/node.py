@@ -25,7 +25,7 @@ HEAD_SETTLE = 0.5
 EXTRA_VIEWS = (0.3, -0.3)          # head yaw of the extra views taken when the picture is uncertain
 MIN_CAT_MARGIN = 0.5               # skip an object whose category is not clearly better than the others (-10 vs 0)
 MAX_ATTEMPTS = 2
-PLAN_ROUND_BUDGET = 6.0            # s of real time to find one object that has a plan; the next round starts at the first untried one
+LEVEL_BUDGET = (2.5, 1.5, 1.5)     # s of real time per collision level to find one object that has a plan
 HAND_CLOSE = [0.10, 0.10, 0.10, 0.10, 0.45, 0.10]   # fingers 1-4, thumb bend, thumb rotation; tune in the simulator
 GRIP_STALL = 0.08                  # fingers stopped this far from where an empty hand ends up: something is between them
 GRIP_EFFORT = 0.05
@@ -50,7 +50,7 @@ class Sorter:
         self.rng = np.random.default_rng(0)
         self.log = robot.get_logger().info
         mode = robot.get_parameter("grasp_mode").value
-        self.modes = ("top", "side") if mode == "top" else ("side", "top")
+        self.modes = ("top", "side") if mode == "top" else ("side",)
         self.sem = None
         if robot.get_parameter("semantic").value:
             from .semantic import Semantic
@@ -139,13 +139,13 @@ class Sorter:
 
     # --- choosing and running a plan -----------------------------------------------------------------------------
     def choose(self, cands, clusters, tz):
-        """First object, in order of: not yet tried since the table last changed, tall first, that has a plan."""
-        deadline = time.monotonic() + PLAN_ROUND_BUDGET
+        """First object, in order of: not yet tried since the table last changed, tall first, that has a plan. Each
+        collision level gets its own slice of real time, so the bolder ones are always tried."""
         order = sorted(cands, key=lambda k: (self.no_plan[k.name], -k.height))
         try:
-            # strict first; when nothing has a plan, the same objects again with a bolder collision model
-            for level in range(len(col.LEVELS)):
+            for level, budget in enumerate(LEVEL_BUDGET):
                 col.set_level(level)
+                deadline = time.monotonic() + budget
                 for c in order:
                     if time.monotonic() > deadline:
                         break
@@ -156,8 +156,6 @@ class Sorter:
                         self.log(f"{c.name}: plan at collision level {level}")
                         return c, plan
                 self.log(f"no plan at collision level {level}")
-                if time.monotonic() > deadline:
-                    break
         finally:
             col.set_level(0)
         for c in order:
@@ -219,6 +217,10 @@ class Sorter:
                 r.sleep(0.6)
                 holding = False
             elif s.hand == "close":
+                q_now = np.array([r.joints[j] for j in arm.names])
+                h_plan, h_now = arm.skeleton(s.q)[0]["H"], arm.skeleton(q_now)[0]["H"]
+                self.log(f"{c.name}: closing at hand base {np.round(h_now, 3)} (planned {np.round(h_plan, 3)}), object at "
+                         f"({c.center[0]:.3f},{c.center[1]:.3f}) h={c.height:.3f} yaw={np.degrees(c.yaw):.0f} ext={np.round(c.extents, 3)}")
                 r.set_hand(side, HAND_CLOSE)
                 r.sleep(1.0)
                 if not self.gripped(side):

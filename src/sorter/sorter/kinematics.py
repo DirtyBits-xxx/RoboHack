@@ -61,21 +61,21 @@ class Arm:
         self.tool = HAND_IN_TCP[side]
         self._static = [pose(rpy_matrix(*j["rpy"]), j["xyz"]) for j in self.joints]
         self._axis = [np.asarray(j["axis"], float) / (np.linalg.norm(j["axis"]) or 1.0) for j in self.joints]
+        self._K = [np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]]) for a in self._axis]
+        self._K2 = [K @ K for K in self._K]
 
     def frames(self, q):
         """Hand pose, joint axes and origins (pelvis frame) and the origin of every chain frame, in one pass."""
         T, k = np.eye(4), 0
         axes, origins, pts = [], [], [T[:3, 3].copy()]
-        for j, S, a in zip(self.joints, self._static, self._axis):
+        I3 = np.eye(3)
+        for j, S, a, K, K2 in zip(self.joints, self._static, self._axis, self._K, self._K2):
             T = T @ S
             if j["type"] == "revolute":
                 axes.append(T[:3, :3] @ a)
                 origins.append(T[:3, 3].copy())
                 c, s_ = np.cos(q[k]), np.sin(q[k])
-                K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
-                R = np.eye(4)
-                R[:3, :3] = np.eye(3) + s_ * K + (1 - c) * (K @ K)
-                T = T @ R
+                T[:3, :3] = T[:3, :3] @ (I3 + s_ * K + (1 - c) * K2)
                 k += 1
             pts.append(T[:3, 3].copy())
         return T, axes, origins, pts
@@ -98,10 +98,13 @@ class Arm:
     def jacobian(self, q):
         T, axes, origins, _ = self.frames(q)
         TH = T @ self.tool
-        J = np.zeros((6, len(q)))
-        for i, (a, o) in enumerate(zip(axes, origins)):
-            J[:3, i] = np.cross(a, TH[:3, 3] - o)
-            J[3:, i] = a
+        A = np.array(axes)
+        r = TH[:3, 3] - np.array(origins)
+        J = np.empty((6, len(q)))
+        J[0] = A[:, 1] * r[:, 2] - A[:, 2] * r[:, 1]
+        J[1] = A[:, 2] * r[:, 0] - A[:, 0] * r[:, 2]
+        J[2] = A[:, 0] * r[:, 1] - A[:, 1] * r[:, 0]
+        J[3:] = A.T
         return J, TH
 
     def ik(self, target, q0, lock=None, w_rot=0.5, iters=80, damping=0.05, tol_pos=2e-3, tol_rot=0.05):
