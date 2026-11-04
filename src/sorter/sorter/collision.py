@@ -10,9 +10,12 @@ from dataclasses import dataclass, field
 import numpy as np
 
 # (skeleton start, end, radius against objects and trays, radius against the table, table margin)
-SEGMENTS = [("shoulder", "elbow", 0.050, 0.050, 0.010),
-            ("elbow", "wrist", 0.045, 0.045, 0.010),
-            ("wrist", "tcp", 0.045, 0.045, 0.010),
+# Conservative radii from the robot model's collision mesh at its rest pose: maximum measured distances
+# for upper arm, forearm and wrist were approximately 0.057, 0.063 and 0.045 m on both sides. These
+# capsules remain approximations: joint sweeps, the other arm and the torso are not fully represented.
+SEGMENTS = [("shoulder", "elbow", 0.060, 0.060, 0.010),
+            ("elbow", "wrist", 0.065, 0.065, 0.010),
+            ("wrist", "tcp", 0.050, 0.050, 0.010),
             ("tcp", "H", 0.050, 0.040, 0.005),
             ("H", "tip", 0.035, 0.0, 0.004)]
 SAMPLE = 0.02          # spacing of the points checked along every capsule, m
@@ -95,8 +98,8 @@ def config_clear(arm, q, scene, held=None, finger_floor=0.004):
     for a, b, r_obj, r_tab, margin in SEGMENTS:
         pts = _samples(sk[a], sk[b])
         if a == "H":
-            # fingers: touching the target object is the point of a grasp; only the table and the trays count
-            if _hits(pts, r_obj, r_tab, scene, finger_floor, objects=False):
+            # The target is excluded from the scene by the caller.  Other objects must still be checked.
+            if _hits(pts, r_obj, r_tab, scene, finger_floor):
                 return False
         elif _hits(pts, r_obj, r_tab, scene, margin):
             return False
@@ -104,8 +107,10 @@ def config_clear(arm, q, scene, held=None, finger_floor=0.004):
         c = TH[:3, :3] @ held.centre_H + TH[:3, 3]
         ax = TH[:3, :3] @ held.axis_H
         pts = _samples(c - ax * held.length / 2, c + ax * held.length / 2)
-        # the carried object rests on the table at the grasp, so its own bottom may touch it: no table radius, small slack
-        if _hits(pts, held.radius, 0.0, scene, -0.004):
+        # The cylinder radius contributes to its vertical extent whenever its axis is tilted. Its bottom
+        # may touch the table at the grasp, but its side must not pass through it during the transfer.
+        table_radius = held.radius * np.sqrt(max(0.0, 1.0 - ax[2] ** 2))
+        if _hits(pts, held.radius, table_radius, scene, -0.004):
             return False
     return True
 

@@ -55,6 +55,7 @@ class Sorter:
             from .semantic import Semantic
             self.sem = Semantic(self.log)
         self.trays, self.maps, self.faulty = dict(P.TRAYS), {}, set()
+        self.halted = False
         self.no_plan = collections.Counter()      # objects found to have no collision-free plan since the table last changed
         self.empty_closed = {"left": np.array(HAND_CLOSE[:4]), "right": np.array(HAND_CLOSE[:4])}
 
@@ -75,7 +76,12 @@ class Sorter:
         return False
 
     def look(self, yaw):
-        self.r.move({"head_pitch_joint": HEAD_PITCH, "head_yaw_joint": yaw, "head_roll_joint": 0.0})
+        result = self.r.move({"head_pitch_joint": HEAD_PITCH, "head_yaw_joint": yaw, "head_roll_joint": 0.0})
+        if not result:
+            raise RuntimeError(f"head movement failed: {result.reason}, {result.worst_joint}")
+        # The servo can keep moving after crossing the position tolerance.  Capture only after it settles;
+        # otherwise a depth frame transformed with a later camera pose smears separate objects together.
+        self.r.sleep(0.8)
 
     def calibrate_hands(self):
         """Where do the fingers stop when the hand closes on nothing? The state channels do not read like the command."""
@@ -93,6 +99,8 @@ class Sorter:
     def grab(self, yaw):
         self.look(yaw)
         frames = self.r.frames(SCAN_FRAMES)
+        if len(frames) < SCAN_FRAMES:
+            raise RuntimeError(f"camera: expected {SCAN_FRAMES} synchronized frames, got {len(frames)}")
         depth = P.median_depth([d for d, _ in frames])
         rgb = frames[-1][1]
         T = self.r.camera_pose()
@@ -115,14 +123,24 @@ class Sorter:
         unsure = len(clusters) < len(remaining) or any(c.name and c.cat_margin < MIN_CAT_MARGIN for c in clusters)
         if unsure:
             allP, allC = [Pp], [C]
+            views = [(clusters, Pp, C)]
             for yaw in EXTRA_VIEWS:
                 p2, c2, _, _ = self.grab(yaw)
                 allP.append(p2)
                 allC.append(c2)
+                view = P.segment_points(p2, c2, tz, self.trays)
+                P.assign(view, cats)
+                views.append((view, p2, c2))
             self.look(0.0)
-            Pp, C = np.concatenate(allP), np.concatenate(allC)
-            clusters = P.segment_points(Pp, C, tz, self.trays)
-            P.assign(clusters, cats)
+            fusedP, fusedC = np.concatenate(allP), np.concatenate(allC)
+            fused = P.segment_points(fusedP, fusedC, tz, self.trays)
+            P.assign(fused, cats)
+            # Fusion can connect neighbouring objects through stray points. Keep a single view when it
+            # yields more independently assignable objects; never let fusion reduce the available candidates.
+            def quality(cs):
+                return (sum(c.name is not None and c.cat_margin >= MIN_CAT_MARGIN for c in cs),
+                        sum(c.name is not None for c in cs))
+            clusters, Pp, C = max(views + [(fused, fusedP, fusedC)], key=lambda v: quality(v[0]))
         if self.sem is not None and clusters:
             names = [n for n in cats if n in OBJECTS]
             sem = self.sem.matrix(rgb, self.r.info, T, clusters, names)
@@ -151,7 +169,10 @@ class Sorter:
     def gripped(self, side):
         pos, eff = self.r.hand[side]
         stalled = float(np.mean(pos[:4]) - np.mean(self.empty_closed[side]))
-        return stalled > GRIP_STALL and float(np.mean(eff[:4])) > GRIP_EFFORT
+        effort = float(np.mean(eff[:4]))
+        self.log(f"{side} grip: stall={stalled:.3f}, effort={effort:.3f}, "
+                 f"thresholds=({GRIP_STALL:.3f}, {GRIP_EFFORT:.3f})")
+        return stalled > GRIP_STALL and effort > GRIP_EFFORT
 
     def carries(self, side, name):
         mass = OBJECTS[name]["mass"] or 0.1
@@ -170,7 +191,11 @@ class Sorter:
         if holding:
             grasp_i = max(i for i, s in enumerate(reached) if s.label == "grasp")
             for s in reversed(reached[grasp_i:-1]):
-                self.go(arm, s.q)
+                if not self.go(arm, s.q):
+                    self.faulty.add(side)
+                    self.halted = True
+                    self.log(f"{side} arm could not return the held object; stopping without opening the hand")
+                    return False
             r.set_hand(side, HAND_OPEN)
             r.sleep(0.6)
             reached = reached[:grasp_i + 1]
@@ -179,8 +204,11 @@ class Sorter:
             r.sleep(0.6)
         if not self.retrace(arm, reached):
             self.faulty.add(side)
-            self.log(f"{side} arm could not withdraw and is not used any more")
-        self.home()
+            self.halted = True
+            self.log(f"{side} arm could not withdraw; stopping the run")
+            return False
+        if not self.home():
+            self.halted = True
         return False
 
     def execute(self, plan, c):
@@ -239,7 +267,8 @@ class Sorter:
                     remaining.discard(pending.name)
                     self.no_plan.clear()      # the table changed: what had no plan may have one now
                     self.maps[pending.tray].mark_placed(pending.slot[:2], pending.extents)
-                    self.log(f"{pending.name} -> {pending.tray} (gone from the table), t={r.now() - t0:.0f}s")
+                    self.log(f"{pending.name}: gone from the original spot; placement in {pending.tray} "
+                             f"not verified, t={r.now() - t0:.0f}s")
                 pending = None
             cands = [c for c in clusters if c.name in remaining and attempts[c.name] < MAX_ATTEMPTS
                      and c.cat_margin >= MIN_CAT_MARGIN]
@@ -255,6 +284,8 @@ class Sorter:
             self.log(f"{c.name}: {plan.mode} grasp with the {plan.side} arm into {plan.tray}")
             if self.execute(plan, c):
                 pending = Pending(c.name, c.center.copy(), c.extents, plan.tray, plan.slot)
+            if self.halted:
+                break
 
 
 def main():

@@ -83,7 +83,7 @@ def home_pose(arm):
     return np.zeros(len(arm.names))
 
 
-RAISE_ROLL = 1.5           # rad, shoulder roll outwards of the raise pose: the hand is lifted beside the body to above the
+RAISE_ROLL = 1.3           # rad, both arms reached +/-1.3 in the simulator; leaves less travel than 1.5
                            # table top before it moves forward (the table edge is 0.22 m from the robot, a hanging arm swung
                            # forward passes through it)
 

@@ -128,11 +128,11 @@ class Robot(Node):
 
     # --- camera --------------------------------------------------------------------------------------------------
     def frames(self, n):
-        """n (depth, rgb) pairs with different depth stamps; the colour frame is the one nearest in time."""
+        """n distinct depth frames paired with a recent colour frame (at most 50 ms apart)."""
         out, last, w0 = [], None, time.monotonic()
         while len(out) < n and time.monotonic() - w0 < 15:
             d, c = self.depth, self.rgb
-            if d is not None and c is not None and d[0] != last:
+            if d is not None and c is not None and d[0] != last and abs(d[0] - c[0]) <= 0.05:
                 out.append((d[1].copy(), c[1].copy()))
                 last = d[0]
             time.sleep(0.02)
