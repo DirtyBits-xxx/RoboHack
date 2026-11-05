@@ -77,6 +77,7 @@ class Plan:
     tray: str
     slot: tuple
     score: float = 0.0
+    held: col.Held = None
 
 
 def home_pose(arm):
@@ -200,7 +201,14 @@ def candidates(cluster, arm_side, modes):
                             continue
                         a = np.array([u[0] * np.cos(tilt), u[1] * np.cos(tilt), -np.sin(tilt)])
                         xy = cluster.center - a[:2] * OBJ_Z - p[:2] * (_half_along(cluster, p) + PALM_GAP)
-                        side_c.append(("side", tuple(a), p, np.array([xy[0], xy[1], z]), pre_side(p), thick, gz,
+                        off = np.array([xy[0], xy[1], z])
+                        # `z_min` lifts a tilted hand to clear the table. Since the hand-frame x axis is then not
+                        # horizontal, that lift also moves the object across the finger row. Re-centre it explicitly;
+                        # the first simulator lift otherwise caught a bottle on only the little finger (x_H=-2.8 cm).
+                        x_axis = np.cross(p, a)
+                        object_centre = np.array([cluster.center[0], cluster.center[1], h / 2])
+                        off += x_axis * float(x_axis @ (object_centre - off))
+                        side_c.append(("side", tuple(a), p, off, pre_side(p), thick, gz,
                                        (-u[0], abs(tilt - np.radians(35)))))
             side_c.sort(key=lambda c: c[7])                               # fingers pointing forward first, tilt near 40 deg
             out += [c[:7] for c in side_c]
@@ -348,5 +356,5 @@ def plan_object(arms, cluster, table_z, scene, tallest, rng, modes, trays, tray_
             for slot in tray_maps[tray].slots(cluster.extents, k=tray_size_slots):
                 steps = plan_place(arm, pick, trays[tray], slot[:2], table_z, tray_height, scene, rng)
                 if steps:
-                    return Plan(side, pick.mode, pick.steps + steps, tray, slot, pick.score)
+                    return Plan(side, pick.mode, pick.steps + steps, tray, slot, pick.score, pick.held)
     return None

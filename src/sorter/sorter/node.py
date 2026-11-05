@@ -30,6 +30,7 @@ GRASP_JOINT_TOL = 0.012             # tighter than transit: 0.04 rad left the ha
 HAND_CLOSE = [0.10, 0.10, 0.10, 0.10, 0.45, 0.10]   # fingers 1-4, thumb bend, thumb rotation; tune in the simulator
 GRIP_STALL = 0.08                  # fingers stopped this far from where an empty hand ends up: something is between them
 GRIP_EFFORT = 0.05
+GRIP_FINGERS = 2                   # one stalled edge finger lifted the bottle briefly, then lost it during transit
 WEIGHT_FRACTION = 0.5              # carried weight must reach this share of the catalogue weight
 SAME_SPOT = 0.04                   # a cluster this close to the old place is the same object, still not moved
 G = 9.81
@@ -166,8 +167,8 @@ class Sorter:
 
     def gripped(self, side):
         pos, eff = self.r.hand[side]
-        stalled = float(np.mean(pos[:4]) - np.mean(self.empty_closed[side]))
-        return stalled > GRIP_STALL and float(np.mean(eff[:4])) > GRIP_EFFORT
+        stalled = np.asarray(pos[:4]) - self.empty_closed[side]
+        return int(np.count_nonzero(stalled > GRIP_STALL)) >= GRIP_FINGERS and float(np.mean(eff[:4])) > GRIP_EFFORT
 
     def carries(self, side, name):
         mass = OBJECTS[name]["mass"] or 0.1
@@ -210,8 +211,31 @@ class Sorter:
                 # weight checks decide whether anything was caught
                 self.log(f"{c.name}: grasp pose reached within {abs(res.worst_err):.2f} rad, closing")
                 res = MoveResult(True)
+            if not res and s.label == "above_tray" and holding and plan.held is not None:
+                q_now = np.array([r.joints[j] for j in arm.names])
+                TH = arm.skeleton(q_now)[1]
+                centre = TH[:3, :3] @ plan.held.centre_H + TH[:3, 3]
+                tray_xy = np.asarray(self.trays[plan.tray])
+                radius = plan.held.radius
+                room = np.asarray(P.TRAY_SIZE) / 2 - radius - 0.01
+                if np.all(np.abs(centre[:2] - tray_xy) < room):
+                    self.log(f"{c.name}: {s.label} blocked, but held centre {np.round(centre, 3)} is inside "
+                             f"{plan.tray}; releasing there")
+                    r.set_hand(side, HAND_OPEN)
+                    r.sleep(0.8)
+                    if reached and not self.go(arm, reached[-1].q):
+                        self.faulty.add(side)
+                        self.log(f"{side} arm could not return from the tray and is not used any more")
+                    elif not self.retrace(arm, reached):
+                        self.faulty.add(side)
+                        self.log(f"{side} arm could not withdraw and is not used any more")
+                    self.home()
+                    return True
             if not res:
                 self.log(f"{c.name}: {s.label}: {res.reason}, {res.worst_joint} off by {res.worst_err:.2f} rad")
+                if res.reason == "blocked":
+                    q_now = np.array([r.joints[j] for j in arm.names])
+                    self.log(f"{c.name}: blocked joints target={np.round(s.q, 3)}, measured={np.round(q_now, 3)}")
                 return self.abort(side, arm, reached, holding)
             reached.append(s)
             if s.hand == "open":
@@ -225,6 +249,8 @@ class Sorter:
                          f"({c.center[0]:.3f},{c.center[1]:.3f}) h={c.height:.3f} yaw={np.degrees(c.yaw):.0f} ext={np.round(c.extents, 3)}")
                 r.set_hand(side, HAND_CLOSE)
                 r.sleep(1.0)
+                self.log(f"{c.name}: grip position {np.round(r.hand[side][0], 2)}, "
+                         f"effort {np.round(r.hand[side][1], 2)}")
                 if not self.gripped(side):
                     self.log(f"{c.name}: nothing in the hand (position {np.round(r.hand[side][0], 2)}, "
                              f"effort {np.round(r.hand[side][1], 2)})")
@@ -265,7 +291,8 @@ class Sorter:
                     remaining.discard(pending.name)
                     self.no_plan.clear()      # the table changed: what had no plan may have one now
                     self.maps[pending.tray].mark_placed(pending.slot[:2], pending.extents)
-                    self.log(f"{pending.name} -> {pending.tray} (gone from the table), t={r.now() - t0:.0f}s")
+                    self.log(f"{pending.name}: gone from its original spot; placement in {pending.tray} is not verified, "
+                             f"t={r.now() - t0:.0f}s")
                 pending = None
             cands = [c for c in clusters if c.name in remaining and attempts[c.name] < MAX_ATTEMPTS
                      and c.cat_margin >= MIN_CAT_MARGIN]
